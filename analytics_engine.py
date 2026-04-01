@@ -18,7 +18,7 @@ DATA_FILES = {
 }
 
 # cache per session — fine for single user, would use Redis in prod
-_cache = {}  # TODO: swap for Redis when scaling
+_cache = {}  
 
 def load_df(source):
     if source not in _cache:
