@@ -1,11 +1,32 @@
 # app.py
 # streamlit frontend — run with: streamlit run app.py
+#
+# the suggested questions feature was added late and the auto-submit behaviour caused
+# problems — if a user clicked a question and wanted to change the store name,
+# the query would fire before they could edit. changed to load-then-submit so the
+# question loads into the box and waits for the user to click Ask
+# simple fix but took a while to notice because in testing I was always using
+# the questions exactly as written
+
+# Few Thoughts - Next Version
+# - Login-based authentication will drive agent scope — a Category Manager logging in
+#   with Men Formal access will only interact with that category's data across all stores,
+#   a Store Manager will be scoped to their store, a Regional Manager to their region's stores
+# - CEO view will support drill-down navigation — chain level to region to store to
+#   category to brand — so a performance exception can be investigated end to end
+#   within the same session without switching context
+# - Agent persona, data access, and retrieval filters will all be derived from the
+#   login profile rather than manual selection, making this production-ready for
+#   enterprise deployment with proper data governance boundaries
+
+# - Once logged, category manager will have store selections
+# - Store Manager will have category selection
 
 import os, time
 from pathlib import Path
 import streamlit as st
 
-# --- *** enter your openai api key here — only one place to change *** ---
+# api key — load from .env, dont hardcode
 from dotenv import load_dotenv
 load_dotenv()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -26,7 +47,7 @@ from rag_backend import (
     check_guardrails, smart_query, quick_ragas_check, CHROMA_PERSIST_DIR,
 )
 
-# --- styles — dark theme ---
+# dark theme styles — tweaked a few times, settled on this
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Source+Sans+3:wght@300;400;500;600&display=swap');
@@ -59,9 +80,16 @@ section[data-testid="stSidebar"] * { color: #cde0ef !important; }
     width: 100%;
 }
 .stButton>button:hover { background: #d4920a !important; }
+div[data-testid="stHorizontalBlock"] div[data-testid="stVerticalBlock"] .stButton>button {
+    height: auto !important; min-height: 4rem;
+    white-space: normal !important; word-wrap: break-word !important;
+    line-height: 1.4 !important; padding: 0.6rem 0.8rem !important;
+    font-size: 0.82rem !important;
+}
 .stTextArea textarea {
     background: #0d1b2a !important; border: 1px solid #1e3a52 !important;
     color: #cde0ef !important; border-radius: 8px !important;
+    caret-color: #f5a623 !important; caret-width: 3px;
 }
 .stTabs [data-baseweb="tab-list"] { background: #0d1b2a; }
 .stTabs [data-baseweb="tab"] { color: #7a9bb5 !important; }
@@ -70,7 +98,7 @@ hr { border-color: #1e3a52 !important; }
 </style>
 """, unsafe_allow_html=True)
 
-# --- session state ---
+# session state defaults
 for k, v in {
     "pipeline_ready": False, "vectorstore": None,
     "retriever": None, "rag_chain": None,
@@ -78,34 +106,50 @@ for k, v in {
     "total_queries": 0, "ragas_scores": [],
     "persona": "category_manager",
     "use_multiquery": False, "run_ragas": False,  # ragas off by default, adds ~10s per query
-    "auto_submit": False, "pending_query": "",
+    "typed_query": "",
+    "input_counter": 0,
+    "submit_now": False,
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
-# --- persona questions ---
+# persona specific default questions — gives each role a relevant starting point
+# these went through several rounds of changes — the routing for some of these
+# was wrong initially and had to add explicit examples to analyse_query() to fix
+# the CEO queries were the hardest — "chain total by category" was extracting
+# "category" as a literal category name which returned no data
+# Also wanted to make questions ready to use rather than typing everytime
+# also changed store manager pandas queries twice when they kept going to RAG
 QUESTIONS = {
     "category_manager": [
+        # pandas queries — need full dataset aggregation
         "Give me Ladies Western performance store-wise with growth and achievement",
-        "Which brands in Men Formal are growing and which are declining?",
-        "Top selling SKUs in Sportswear — which have low stock and need reorder?",
-        "How many loyalty customers shopped Ladies Ethnic this week?",
-        "Which offers in my category had the highest bill uplift?",
-        "Which SKUs are at critical or OOS stock status across all stores?",
+        "What is chain total revenue vs target for all categories this week?",
+        "Which stores are below 90% achievement this week across all categories?",
+        # rag queries — qualitative reasoning, basket affinity, offer intelligence
+        "Which offers worked best in Ladies Ethnic this week and why — should I repeat them?",
+        "How is Bangalore_Koramangala performing in Ladies Western and what actions should I take?",
+        "Which SKUs in Men Formal have strong basket affinity — what are customers buying together?",
     ],
     "store_manager": [
-        "How many bills did Mumbai_Thane cut this week vs last week and last year?",
-        "What is the conversion rate for Bangalore_Koramangala and how is it trending?",
-        "Which categories grew and which declined in Delhi_VasantKunj this week?",
-        "Show me store achievement vs target for Pune_Kothrud",
-        "How can I improve my store business next week — what specific actions?",
-        "Which SKUs in my store are at critical stock — what should I reorder?",
+        # pandas queries — complete store picture, all categories guaranteed
+        "Show me all category performance for Mumbai_Thane this week — achievement, bills, WoW",
+        "What is the conversion rate trend for Bangalore_Koramangala over last 3 weeks?",
+        "Which categories in Delhi_VasantKunj grew and which declined this week?",
+        # rag queries — qualitative, why questions, offer and basket intelligence
+        "Why is conversion dropping in Mumbai_Thane and what should I do to fix it next week?",
+        "Which offer ran in Mumbai_Thane this week, how did it perform, and should I repeat it?",
+        "What are customers buying together in Pune_Kothrud — which SKUs should I bundle on the gondola?",
     ],
     "ceo": [
-        "Give me chain performance headline — which stores and categories need attention?",
-        "Which 3 stores are consistently underperforming and what intervention is needed?",
-        "What is working in our offer strategy and where are we wasting margin?",
-        "What are the top 5 decisions I need to make this week for the business?",
+        # pandas queries — chain level aggregation
+        "Rank all stores by achievement this week — show top 3 and bottom 3",
+        "What is chain total revenue, target and achievement this week by category?",
+        "Show me growth trends for all stores, categories and loyalty over last 3 weeks",
+        # rag queries — synthesised intelligence, exceptions, strategic view
+        "What are the top exceptions this week that need my intervention and what action should I take?",
+        "Which offer strategy is working this week and where are we wasting margin?",
+        "What is the loyalty health of the chain — where is basket premium strong and where is it weak?",
     ],
 }
 
@@ -115,7 +159,7 @@ PERSONA_LABELS = {
     "ceo":              ("👔 CEO Review",        "#e07c5c"),
 }
 
-# --- sidebar ---
+# sidebar
 with st.sidebar:
     st.markdown("### ⚙️ Configuration")
 
@@ -130,6 +174,9 @@ with st.sidebar:
     if persona_choice != st.session_state.persona:
         st.session_state.persona = persona_choice
         st.session_state.chat_history = []
+        st.session_state.typed_query = ""
+        st.session_state.input_counter += 1
+        st.session_state.submit_now = False
         if st.session_state.pipeline_ready:
             vs = st.session_state.vectorstore
             st.session_state.retriever = build_retriever(vs, OPENAI_API_KEY, False)
@@ -138,20 +185,36 @@ with st.sidebar:
             )
 
     st.markdown("---")
-    st.session_state.use_multiquery = st.checkbox(
+    new_multiquery = st.checkbox(
         "Multi-Query Retrieval",
         value=st.session_state.use_multiquery,
         help="Rewrites query 3 ways for better recall. Adds ~15s per query."
     )
-    st.session_state.run_ragas = st.checkbox(
+    if new_multiquery != st.session_state.use_multiquery:
+        st.session_state.use_multiquery = new_multiquery
+        st.session_state.typed_query = ""
+        st.session_state.input_counter += 1
+        st.session_state.submit_now = False
+
+    new_ragas = st.checkbox(
         "RAGAS Evaluation",
         value=st.session_state.run_ragas,
         help="Scores faithfulness and relevancy after each answer."
     )
+    # TODO: RAGAS adds ~10s per query, should run async
+    # leaving it synchronous for now — fine for demo, not for prod
+    if new_ragas != st.session_state.run_ragas:
+        st.session_state.run_ragas = new_ragas
+        st.session_state.typed_query = ""
+        st.session_state.input_counter += 1
+        st.session_state.submit_now = False
 
     st.markdown("---")
     if st.button("🚀 Build Pipeline"):
-        with st.spinner("Loading Excel data and building vector store..."):
+        st.session_state.typed_query = ""
+        st.session_state.input_counter += 1
+        st.session_state.submit_now = False
+        with st.spinner("Loading Data and building vector store..."):
             try:
                 vs = build_pipeline(OPENAI_API_KEY, "./data",
                                     st.session_state.use_multiquery)
@@ -168,6 +231,9 @@ with st.sidebar:
                 st.error(f"Error: {e}")
 
     if st.button("🔄 Rebuild (force reindex)"):
+        st.session_state.typed_query = ""
+        st.session_state.input_counter += 1
+        st.session_state.submit_now = False
         import shutil
         if Path(CHROMA_PERSIST_DIR).exists():
             shutil.rmtree(CHROMA_PERSIST_DIR)
@@ -185,13 +251,6 @@ with st.sidebar:
             except Exception as e:
                 st.error(f"Error: {e}")
 
-    if st.button("🗑️ Clear Chat"):
-        st.session_state.chat_history  = []
-        st.session_state.total_queries = 0
-        st.session_state.latencies     = []
-        st.session_state.ragas_scores  = []
-        st.rerun()
-
     st.markdown("---")
     status_color = "#4caf7d" if st.session_state.pipeline_ready else "#e05c5c"
     status_text  = "Active" if st.session_state.pipeline_ready else "Not Built"
@@ -201,22 +260,22 @@ with st.sidebar:
                     len(st.session_state.latencies), 2) if st.session_state.latencies else 0
     st.markdown(f"Queries: **{st.session_state.total_queries}** | Avg latency: **{avg_lat}s**")
 
-# --- main header ---
+# header
 label, color = PERSONA_LABELS[st.session_state.persona]
 st.markdown(f"""
 <div class="ri-header">
     <h1>🛍️ Retail Intelligence Agent</h1>
-    <p>Weekly Sales · Offer Impact · Loyalty · SKU Performance — Monday Review Ready
+    <p>Weekly Sales · Offer Impact · Loyalty · SKU Performance — Weekly Business Review Ready
     &nbsp;|&nbsp; <span style='color:{color};font-weight:600;'>{label}</span></p>
 </div>
 """, unsafe_allow_html=True)
 
 tab_chat, tab_data, tab_about = st.tabs(["💬 Chat", "📂 Data Preview", "ℹ️ About"])
 
-# --- chat tab ---
+# chat
 with tab_chat:
 
-    # Suggested questions — persona specific
+    # persona specific default questions — gives each role a relevant starting point
     qs = QUESTIONS.get(st.session_state.persona, [])
     st.markdown("<p style='color:#5a80a0;font-size:0.78rem;text-transform:uppercase;"
                 "letter-spacing:0.8px;margin-bottom:0.5rem;'>Suggested Questions</p>",
@@ -224,44 +283,48 @@ with tab_chat:
     cols = st.columns(3)
     for i, q in enumerate(qs[:6]):
         with cols[i % 3]:
-            if st.button(q[:48] + ("…" if len(q) > 48 else ""), key=f"sq_{i}"):
-                st.session_state.pending_query = q
-                st.session_state.auto_submit   = True
+            if st.button(q, key=f"sq_{i}"):
+                st.session_state.typed_query = q
+                st.session_state.input_counter += 1
+                st.session_state.submit_now = False  # load into box, don't auto-submit
                 st.rerun()
 
     st.markdown("---")
 
-    # Text input — prefill from suggested question if clicked
-    default_text = st.session_state.pending_query if st.session_state.pending_query else ""
     query = st.text_area(
         "Your question:",
-        value=default_text,
+        value=st.session_state.typed_query,
         height=80,
         placeholder="Ask about sales performance, offers, loyalty, SKU stock, or what to do next week…",
-        key="query_input",
+        key=f"query_input_{st.session_state.input_counter}",
     )
 
     col1, col2 = st.columns([4, 1])
     with col1:
         send = st.button("Ask →", type="primary")
     with col2:
-        if st.button("Clear Input"):
-            st.session_state.pending_query = ""
+        if st.button("🗑️ Clear"):
+            st.session_state.typed_query = ""
+            st.session_state.input_counter += 1
+            st.session_state.submit_now = False
+            st.session_state.chat_history = []
+            st.session_state.total_queries = 0
+            st.session_state.latencies = []
+            st.session_state.ragas_scores = []
             st.rerun()
 
-    # Auto-submit when suggested question was clicked
-    if st.session_state.auto_submit and st.session_state.pending_query:
+    # auto submit when suggested question was clicked
+    if st.session_state.submit_now:
         send = True
-        st.session_state.auto_submit  = False
-        query = st.session_state.pending_query
-        st.session_state.pending_query = ""
+        query = st.session_state.typed_query
+        st.session_state.submit_now = False
 
     # Run query
     if send and query.strip():
         if not st.session_state.pipeline_ready:
             st.warning("Build the pipeline first using the sidebar button.")
         else:
-            with st.spinner("Retrieving from Excel data and generating answer…"):
+            with st.spinner("Retrieving data and generating answer…"):
                 try:
                     # guardrail first
                     guard = check_guardrails(
@@ -280,6 +343,7 @@ with tab_chat:
                         st.session_state.rag_chain,
                         OPENAI_API_KEY,
                         st.session_state.persona,
+                        st.session_state.vectorstore,
                     )
 
                     # Optional RAGAS
@@ -302,6 +366,8 @@ with tab_chat:
                     import traceback
                     st.error(f"Query failed: {e}")
                     st.code(traceback.format_exc())
+                    # keeping full traceback visible — useful during dev
+                    # would suppress this in prod and log to file instead
 
     # Display chat history
     if st.session_state.chat_history:
@@ -336,7 +402,7 @@ with tab_chat:
 </div>
 """, unsafe_allow_html=True)
 
-# --- data preview tab ---
+# data preview
 with tab_data:
     import pandas as pd
     file_map = {
@@ -354,7 +420,7 @@ with tab_data:
     else:
         st.warning(f"File not found: {fpath}. Run generate_data.py first.")
 
-# --- about tab ---
+# about
 with tab_about:
     st.markdown("""
 <style>
@@ -368,7 +434,7 @@ with tab_about:
 <h3>Retail Intelligence Agent</h3>
 
 **The Business Problem**
-Monday business reviews in large format retail consume hours of manually cross-referencing
+Weekly business reviews in large format retail consume hours of manually cross-referencing
 Excel reports across stores and categories. This agent collapses that into a single
 natural language interface with instant, cited, action-oriented answers.
 
@@ -384,7 +450,7 @@ tells you what happened is a report. A review that tells you what to do is intel
 With 12 stores × 8 categories generating recommendations simultaneously, the system uses
 a hierarchy: routine alerts go direct to the responsible person → coordination conflicts
 surface in a store-category sync → only material exceptions reach the CEO as a
-pre-synthesised decision brief. Monday meeting: 8 hours → 90 minutes.
+pre-synthesised decision brief. Weekly business review meeting: 8 hours → 90 minutes.
 
 **In Production**
 Authentication would restrict each user to their role and data scope — a Men category
