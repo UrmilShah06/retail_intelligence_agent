@@ -43,7 +43,6 @@ st.set_page_config(
 
 from rag_backend import (
     build_pipeline, build_retriever, build_rag_chain,
-    build_filtered_retriever, route_question_to_source,
     check_guardrails, smart_query, quick_ragas_check, CHROMA_PERSIST_DIR,
 )
 

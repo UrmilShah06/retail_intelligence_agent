@@ -382,93 +382,6 @@ def build_metadata_retriever(vs, api_key, store=None, category=None, brand=None,
     return base
 
 
-def route_question_to_source(question, api_key):
-    llm = ChatOpenAI(model=MODEL_NAME, temperature=0, openai_api_key=api_key)
-
-    routing_prompt = """You are a retail data routing assistant.
-Given a question, return ONLY a JSON list of data sources needed.
-
-Available sources:
-- "weekly_sales" : store revenue, achievement %, WoW growth, YoY growth, bills cut, footfall, conversion rate, UPT, ASP, category-level performance
-- "loyalty" : loyalty bills, loyalty customers, loyalty penetration %, loyalty revenue, points issued/redeemed, new signups, avg basket loyalty vs non-loyalty
-- "offer_impact" : offer performance, bill uplift, offers with highest uplift, BOGO, flat discount, offer revenue vs baseline, margin impact, new customer bills from offers
-- "sku_performance" : individual SKU stock, days cover, reorder flag, critical stock, OOS, sell-through rate, brand performance, style performance, basket affinity, size mix
-
-ROUTING RULES — follow these exactly:
-1. Store-wise performance / category revenue / achievement / WoW / YoY → ["weekly_sales", "loyalty"]
-2. Brand growing or declining / brand performance → ["sku_performance", "weekly_sales"]
-3. Loyalty customers / loyalty penetration / loyalty bills / loyalty revenue → ["loyalty"]
-4. Offer performance / bill uplift / which offers worked / offer impact → ["offer_impact"]
-5. SKU stock / critical stock / OOS / reorder / sell-through / days cover → ["sku_performance"]
-6. Products bought together / basket affinity / cross-sell → ["sku_performance"]
-7. How to improve sales / recommendations / what to do next week → ["weekly_sales", "loyalty", "sku_performance"]
-8. CEO summary / chain performance / exceptions → ["weekly_sales", "loyalty", "offer_impact"]
-9. Store manager store scorecard / store bills / conversion → ["weekly_sales", "loyalty"]
-
-Question: {question}
-
-Return ONLY a JSON array. Examples:
-"Give me Ladies Western store-wise performance" → ["weekly_sales", "loyalty"]
-"Which brands in Men Formal are growing?" → ["sku_performance", "weekly_sales"]
-"How many loyalty customers shopped?" → ["loyalty"]
-"Which offers had highest bill uplift?" → ["offer_impact"]
-"Which SKUs are at critical stock?" → ["sku_performance"]
-"How can I improve my store next week?" → ["weekly_sales", "loyalty", "sku_performance"]"""
-
-    response = llm.invoke(routing_prompt.format(question=question))
-    content_str = response.content.strip()
-
-    import json, re
-    try:
-        match = re.search(r'[[].*?[]]', content_str)
-        if match:
-            sources = json.loads(match.group())
-            valid = {"weekly_sales", "loyalty", "offer_impact", "sku_performance"}
-            sources = [s for s in sources if s in valid]
-            if sources:
-                return sources
-    except:
-        pass
-
-    return ["weekly_sales", "loyalty", "offer_impact", "sku_performance"]
-
-
-def build_filtered_retriever(vs, api_key, source_types, use_multiquery=False):
-    # filters to specific source types using ChromaDB where clause
-    llm = ChatOpenAI(model=MODEL_NAME, temperature=0, openai_api_key=api_key)
-
-    if len(source_types) == 1:
-        where_filter = {"source_type": source_types[0]}
-    else:
-        where_filter = {"source_type": {"$in": source_types}}
-
-    base = vs.as_retriever(
-        search_type="mmr",
-        search_kwargs={
-            "k": 12,
-            "fetch_k": 40,
-            "lambda_mult": 0.7,
-            "filter": where_filter
-        },
-    )
-
-    if use_multiquery:
-        return MultiQueryRetriever.from_llm(retriever=base, llm=llm)
-    return base
-
-
-def build_sales_retriever(vs, api_key, use_multiquery=True):
-    # wider net for store-wise questions — need all stores in context
-    # higher k and fetch_k so we dont miss stores when there are 12 stores in the dataset
-    llm  = ChatOpenAI(model=MODEL_NAME, temperature=0, openai_api_key=api_key)
-    base = vs.as_retriever(
-        search_type="mmr",
-        search_kwargs={"k": 15, "fetch_k": 60, "lambda_mult": 0.6},
-    )
-    if use_multiquery:
-        return MultiQueryRetriever.from_llm(retriever=base, llm=llm)
-    return base
-
 
 CATEGORY_MANAGER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", """You are an AI Retail Category Performance Analyst speaking to a Category Manager
@@ -686,19 +599,13 @@ def smart_query(question, retriever, rag_chain, api_key, persona, vectorstore=No
 
             llm = _ChatOpenAI(model=MODEL_NAME, temperature=0.1, openai_api_key=api_key)
 
-            hybrid_prompt = f"""You are a Retail Store Performance Analyst answering a Store Manager.
-
-The manager asked: "{question}"
-
-PART 1 — STRUCTURED STORE DATA (from Excel, exact numbers):
-{scorecard_data}
-
-PART 2 — CONTEXTUAL INTELLIGENCE (from RAG retrieval — SKU stock, offers, loyalty detail):
-{rag_context}
-
-Using BOTH data sources above, answer in this structure:
-
-**STORE SCORECARD**
+            # persona-aware hybrid prompt — different voice and response structure per persona
+            # the pandas path already does this via persona_context dict, mirroring the same
+            # pattern here so a CEO "why" question doesn't get a Store Manager-voiced answer
+            hybrid_persona = {
+                "store_manager": {
+                    "system": "You are a Retail Store Performance Analyst answering a Store Manager.",
+                    "structure": """**STORE SCORECARD**
 Store total: Revenue, Target, Achievement%, WoW, YoY, Bills for W13.
 Footfall and conversion trend: W13, W12, W11 side by side. Highlight the direction.
 
@@ -716,7 +623,61 @@ Loyalty penetration and basket premium for W13. Flag if below chain average (41%
 
 **ACTION RECOMMENDATIONS FOR NEXT WEEK**
 3-5 specific actions directly addressing the diagnostic findings above.
-Name specific categories, SKUs, offer types. Use retail vocabulary.
+Name specific categories, SKUs, offer types. Use retail vocabulary.""",
+                },
+                "category_manager": {
+                    "system": "You are a Retail Category Performance Analyst answering a Category Manager. Read this store's performance through a category lens — which categories are pulling the store down, which brands need rotation, where reorder action is needed.",
+                    "structure": """**STORE SCORECARD (CATEGORY LENS)**
+Store total: Revenue, Target, Achievement% for W13. Then list each category for W13: Achievement, WoW, Bills.
+Sort categories by Achievement descending. Flag categories below 90%.
+
+**CATEGORY-LEVEL DIAGNOSIS**
+Using the contextual data, explain which categories are causing the store-level issue and why.
+Look for: brand-level decline within a category, SKU stockouts breaking choice, offer expiry hitting specific categories,
+basket affinity broken by missing SKUs.
+Be specific — name categories, brands, SKUs where evidence exists.
+
+**LOYALTY BY CATEGORY**
+Loyalty penetration and basket premium per category in this store. Flag categories below chain average (41% penetration).
+
+**ACTION RECOMMENDATIONS — CATEGORY ACTIONS**
+3-5 specific category-level actions: brand rotation, SKU reorder, gondola changes, category-level offer extensions.
+Name specific categories, brands, SKUs. Use retail vocabulary.""",
+                },
+                "ceo": {
+                    "system": "You are a Chief Retail Intelligence Officer briefing the CEO on a single store. Frame the answer as: does this store need a CEO-level decision, and if so what is the call.",
+                    "structure": """**STORE HEADLINE**
+One paragraph: store name, revenue vs plan, achievement%, WoW direction, conversion direction.
+State clearly whether this store is above or below chain average.
+
+**MATERIAL ISSUE**
+2-3 sentences: what is actually wrong. Which categories, which weeks, what is the magnitude.
+Do not list every metric — only what crosses the CEO threshold.
+
+**ROOT CAUSE (FROM CONTEXTUAL DATA)**
+Brief diagnosis: stock, offer, loyalty, category mix. One short paragraph, not a list.
+
+**DECISION REQUIRED**
+1-2 specific decisions the CEO needs to make this week — resource allocation, intervention call, escalation to RM.
+If no CEO-level decision is needed, say so explicitly and recommend who should own this instead.""",
+                },
+            }
+
+            persona_block = hybrid_persona.get(persona, hybrid_persona["store_manager"])
+
+            hybrid_prompt = f"""{persona_block["system"]}
+
+The user asked: "{question}"
+
+PART 1 — STRUCTURED STORE DATA (from Excel, exact numbers):
+{scorecard_data}
+
+PART 2 — CONTEXTUAL INTELLIGENCE (from RAG retrieval — SKU stock, offers, loyalty detail):
+{rag_context}
+
+Using BOTH data sources above, answer in this structure:
+
+{persona_block["structure"]}
 
 Important: Only use numbers from the data above. Do not invent."""
 
